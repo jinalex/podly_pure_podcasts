@@ -1,3 +1,4 @@
+import base64
 import logging
 import shutil
 import time
@@ -5,6 +6,7 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any
 
+import requests
 from groq import Groq
 from openai import OpenAI
 from openai.types.audio.transcription_segment import TranscriptionSegment
@@ -214,6 +216,93 @@ class OpenAIWhisperTranscriber(Transcriber):
             self.logger.debug(f"Got {len(segments)} segments")
 
             return segments
+
+
+def is_cloudflare_workers_ai(base_url: str | None) -> bool:
+    return bool(base_url) and "api.cloudflare.com" in str(base_url)
+
+
+class CloudflareWhisperTranscriber(OpenAIWhisperTranscriber):
+    """Cloudflare Workers AI Whisper via the native ``/ai/run`` endpoint.
+
+    Workers AI's OpenAI-compatible API has no ``/audio/transcriptions``, so
+    this reuses the remote transcriber's chunking and only swaps the API call.
+    Configure as remote whisper with
+    ``base_url=https://api.cloudflare.com/client/v4/accounts/<id>/ai`` and
+    ``model=@cf/openai/whisper-large-v3-turbo``.
+    """
+
+    MAX_ATTEMPTS = 3
+
+    def __init__(self, logger: logging.Logger, config: RemoteWhisperConfig):
+        self.logger = logger
+        self.config = config
+        base = config.base_url.rstrip("/")
+        if base.endswith("/v1"):
+            base = base[: -len("/v1")]
+        self.run_url = f"{base}/run/{config.model}"
+        self.session = requests.Session()
+        self.session.headers["Authorization"] = f"Bearer {config.api_key}"
+
+    @property
+    def model_name(self) -> str:
+        return f"cloudflare_{self.config.model}"
+
+    def get_segments_for_chunk(  # type: ignore[override]
+        self, chunk_path: str, language: str
+    ) -> list[TranscriptionSegment]:
+        with open(chunk_path, "rb") as f:
+            audio_b64 = base64.b64encode(f.read()).decode("ascii")
+        payload: dict[str, Any] = {"audio": audio_b64, "vad_filter": True}
+        if language:
+            payload["language"] = language
+
+        last_error: Exception | None = None
+        for attempt in range(1, self.MAX_ATTEMPTS + 1):
+            self.logger.info(
+                "[CLOUDFLARE_API_CALL] Sending chunk %s (attempt %d/%d)",
+                chunk_path,
+                attempt,
+                self.MAX_ATTEMPTS,
+            )
+            try:
+                resp = self.session.post(
+                    self.run_url, json=payload, timeout=self.config.timeout_sec
+                )
+                if resp.status_code >= 500 or resp.status_code == 429:
+                    raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
+                resp.raise_for_status()
+                return self.parse_response(resp.json())
+            except (requests.RequestException, RuntimeError) as exc:
+                last_error = exc
+                self.logger.warning(
+                    "[CLOUDFLARE_API_CALL] Attempt %d failed: %s", attempt, exc
+                )
+                if attempt < self.MAX_ATTEMPTS:
+                    time.sleep(2**attempt)
+        raise RuntimeError(f"Cloudflare Whisper failed: {last_error}")
+
+    @staticmethod
+    def parse_response(body: dict[str, Any]) -> list[TranscriptionSegment]:
+        if not body.get("success", True):
+            raise RuntimeError(f"Cloudflare Whisper error: {body.get('errors')}")
+        result = body.get("result") or {}
+        segments = result.get("segments") or []
+        return [
+            TranscriptionSegment(
+                id=i,
+                avg_logprob=float(seg.get("avg_logprob") or 0.0),
+                compression_ratio=float(seg.get("compression_ratio") or 0.0),
+                no_speech_prob=float(seg.get("no_speech_prob") or 0.0),
+                seek=0,
+                temperature=float(seg.get("temperature") or 0.0),
+                tokens=[],
+                start=float(seg["start"]),
+                end=float(seg["end"]),
+                text=str(seg.get("text") or ""),
+            )
+            for i, seg in enumerate(segments)
+        ]
 
 
 class GroqTranscriptionSegment(BaseModel):
