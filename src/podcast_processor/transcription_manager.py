@@ -13,11 +13,13 @@ from shared.config import (
 )
 
 from .transcribe import (
+    CloudflareWhisperTranscriber,
     GroqWhisperTranscriber,
     LocalWhisperTranscriber,
     OpenAIWhisperTranscriber,
     TestWhisperTranscriber,
     Transcriber,
+    is_cloudflare_workers_ai,
 )
 
 DEFAULT_LANGUAGE = "en"
@@ -54,6 +56,8 @@ class TranscriptionManager:
         if isinstance(self.config.whisper, TestWhisperConfig):
             return TestWhisperTranscriber(self.logger)
         if isinstance(self.config.whisper, RemoteWhisperConfig):
+            if is_cloudflare_workers_ai(self.config.whisper.base_url):
+                return CloudflareWhisperTranscriber(self.logger, self.config.whisper)
             return OpenAIWhisperTranscriber(self.logger, self.config.whisper)
         if isinstance(self.config.whisper, LocalWhisperConfig):
             return LocalWhisperTranscriber(self.logger, self.config.whisper.model)
