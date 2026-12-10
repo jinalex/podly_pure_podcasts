@@ -13,7 +13,8 @@ from podcast_processor.audio import (
     get_audio_duration_ms,
     snap_segments_to_silences,
 )
-from shared.config import Config
+from podcast_processor.edge_refiner import EdgeRefiner
+from shared.config import Config, RemoteWhisperConfig
 
 
 class AudioProcessor:
@@ -411,11 +412,31 @@ class AudioProcessor:
         if blocks:
             silences = detect_silences(str(post.unprocessed_audio_path))
             blocks = snap_segments_to_silences(blocks, silences)
+            blocks = self._refine_edges_to_words(post, blocks, duration_ms)
             blocks = [(max(0, a), min(duration_ms, b)) for a, b in blocks]
+        self.logger.info("Jev cuts for post %s (ms): %s", post.id, blocks)
         clip_segments_with_crossfade(
             blocks, in_path=str(post.unprocessed_audio_path), out_path=output_path
         )
         return blocks
+
+    def _refine_edges_to_words(
+        self, post: Post, blocks: list[tuple[int, int]], duration_ms: int
+    ) -> list[tuple[int, int]]:
+        """Cut at the exact word where each ad starts and ends, when possible."""
+        whisper = getattr(self.config, "whisper", None)
+        if not isinstance(whisper, RemoteWhisperConfig) or not EdgeRefiner.supported(
+            whisper
+        ):
+            return blocks
+        # Imported here: jev_classifier imports app models at module load.
+        from podcast_processor.jev_classifier import JevClient, JevSettings
+
+        settings = JevSettings.from_env()
+        refiner = EdgeRefiner(
+            whisper, settings.model, JevClient(settings.api_key), self.logger
+        )
+        return refiner.refine(blocks, str(post.unprocessed_audio_path), duration_ms)
 
     def _finish_processed_audio(
         self,

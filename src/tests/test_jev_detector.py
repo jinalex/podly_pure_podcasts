@@ -8,6 +8,13 @@ from podcast_processor.audio import (
     snap_segments_to_silences,
 )
 from podcast_processor.audio_processor import join_lines_into_blocks
+from podcast_processor.edge_refiner import (
+    Word,
+    build_word_request,
+    cut_before,
+    split_point,
+    words_from_cloudflare,
+)
 from podcast_processor.jev_classifier import (
     JevSettings,
     build_request,
@@ -115,3 +122,56 @@ def test_snap_merges_blocks_that_meet() -> None:
     silences = [(20.0, 20.4)]
     out = snap_segments_to_silences([(0, 19_000), (21_000, 40_000)], silences)
     assert out == [(0, 40_000)]
+
+
+def _words(*items: tuple[str, float, float]) -> list[Word]:
+    return [Word(t, a, b) for t, a, b in items]
+
+
+def test_words_from_cloudflare_adds_offset() -> None:
+    body = {
+        "result": {
+            "segments": [
+                {"words": [{"word": " thank", "start": 0.0, "end": 0.3}]},
+                {"words": [{"word": " Stripe", "start": 1.0, "end": 1.4}]},
+            ]
+        }
+    }
+    assert words_from_cloudflare(body, 100.0) == _words(
+        ("thank", 100.0, 100.3), ("Stripe", 101.0, 101.4)
+    )
+
+
+def test_build_word_request_asks_about_every_word() -> None:
+    words = _words(("a", 0.0, 0.1), ("b", 0.2, 0.3))
+    body = build_word_request(words, "jev-1.14.0")
+    assert body["state"]["excerpt"] == "[W000] a [W001] b"
+    assert set(body["questions"]) == {"w0", "w1"}
+    assert body["questions"]["w1"]["type"] == "noul"
+    assert "W001" in body["questions"]["w1"]["instructions"]
+
+
+def test_split_point_finds_ad_start() -> None:
+    # "...thank you very much | Stripe Economics recently..."
+    probs = [0.1, 0.2, 0.1, 0.2, 0.9, 0.8, 0.9]
+    k, contrast = split_point(probs, "start")
+    assert k == 4
+    assert contrast > 0.6
+
+
+def test_split_point_finds_ad_end() -> None:
+    probs = [0.9, 0.9, 0.8, 0.1, 0.2]
+    k, contrast = split_point(probs, "end")
+    assert k == 3
+    assert contrast > 0.6
+
+
+def test_split_point_reports_low_contrast_when_unclear() -> None:
+    _, contrast = split_point([0.6, 0.6, 0.6, 0.6], "start")
+    assert contrast < 0.3
+
+
+def test_cut_before_lands_in_the_gap() -> None:
+    words = _words(("much", 10.0, 10.4), ("Stripe", 11.0, 11.5))
+    assert cut_before(words, 1) == pytest.approx(10.7)
+    assert cut_before(words, 0) == pytest.approx(9.95)
