@@ -2,6 +2,7 @@ from typing import Any
 
 import pytest
 
+from podcast_processor.ad_detector import ad_detector_name
 from podcast_processor.audio import (
     parse_silencedetect,
     snap_segments_to_silences,
@@ -9,7 +10,6 @@ from podcast_processor.audio import (
 from podcast_processor.audio_processor import join_lines_into_blocks
 from podcast_processor.jev_classifier import (
     JevSettings,
-    ad_detector_name,
     build_request,
     score_lines,
     window_starts,

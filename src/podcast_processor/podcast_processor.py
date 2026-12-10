@@ -15,6 +15,7 @@ from app.extensions import db
 from app.models import Post, ProcessingJob, TranscriptSegment
 from app.writer.client import writer_client
 from podcast_processor.ad_classifier import AdClassifier, ClassificationIncompleteError
+from podcast_processor.ad_detector import ad_detector_name
 from podcast_processor.audio import (
     clip_segments_exact,
     get_audio_duration_ms,
@@ -37,7 +38,6 @@ from podcast_processor.chapter_writer import (
     recalculate_chapter_times,
     write_adjusted_chapters,
 )
-from podcast_processor.jev_classifier import JevAdClassifier, ad_detector_name
 from podcast_processor.podcast_downloader import PodcastDownloader, sanitize_title
 from podcast_processor.processing_status_manager import ProcessingStatusManager
 from podcast_processor.prompt import (
@@ -147,7 +147,7 @@ class PodcastProcessor:
         else:
             self.ad_classifier = ad_classifier
 
-        self.jev_classifier: JevAdClassifier | None = None
+        self.jev_classifier: Any | None = None
 
         if audio_processor is None:
             self.audio_processor = AudioProcessor(config=config, logger=self.logger)
@@ -1021,6 +1021,10 @@ class PodcastProcessor:
         )
         if ad_detector_name() == "jev":
             if self.jev_classifier is None:
+                # Imported here: jev_classifier imports app models, which import
+                # this module.
+                from podcast_processor.jev_classifier import JevAdClassifier
+
                 self.jev_classifier = JevAdClassifier(
                     logger=self.logger, db_session=self.db_session
                 )

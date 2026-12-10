@@ -4,6 +4,7 @@ from typing import Any
 from app.extensions import db
 from app.models import Identification, ModelCall, Post, TranscriptSegment
 from app.writer.client import writer_client
+from podcast_processor.ad_detector import ad_detector_name
 from podcast_processor.ad_merger import AdMerger
 from podcast_processor.audio import (
     clip_segments_with_crossfade,
@@ -12,7 +13,6 @@ from podcast_processor.audio import (
     get_audio_duration_ms,
     snap_segments_to_silences,
 )
-from podcast_processor.jev_classifier import ad_detector_name
 from shared.config import Config
 
 

@@ -45,14 +45,6 @@ AD_CRITERIA = {
 }
 
 
-def ad_detector_name() -> str:
-    """Which detector to use: ``jev`` or ``llm`` (Podly's built-in one)."""
-    explicit = os.environ.get("AD_DETECTOR", "").strip().lower()
-    if explicit in ("jev", "llm"):
-        return explicit
-    return "jev" if os.environ.get("TYPESAFE_API_KEY") else "llm"
-
-
 @dataclass(frozen=True)
 class JevSettings:
     api_key: str
