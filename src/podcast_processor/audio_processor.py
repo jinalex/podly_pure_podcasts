@@ -42,7 +42,7 @@ class AudioProcessor:
     # Jev scores every line on its own, so its output needs none of the LLM
     # path's padding: join ads closer than this, drop blocks shorter than that.
     JEV_JOIN_GAP_SECONDS = 15.0
-    JEV_MIN_BLOCK_SECONDS = 10.0
+    JEV_MIN_BLOCK_SECONDS = 5.0
 
     def get_jev_ad_segments(self, post: Post) -> list[tuple[float, float]]:
         """Ad lines from the Jev detector, joined into blocks by time gap only."""
