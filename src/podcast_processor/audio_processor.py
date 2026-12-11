@@ -1,12 +1,21 @@
 import logging
+import os
 from typing import Any
 
 from app.extensions import db
 from app.models import Identification, ModelCall, Post, TranscriptSegment
 from app.writer.client import writer_client
+from podcast_processor.ad_detector import ad_detector_name
 from podcast_processor.ad_merger import AdMerger
-from podcast_processor.audio import clip_segments_with_fade, get_audio_duration_ms
-from shared.config import Config
+from podcast_processor.audio import (
+    clip_segments_with_crossfade,
+    clip_segments_with_fade,
+    detect_silences,
+    get_audio_duration_ms,
+    snap_segments_to_silences,
+)
+from podcast_processor.edge_refiner import EdgeRefiner
+from shared.config import Config, RemoteWhisperConfig
 
 
 class AudioProcessor:
@@ -31,6 +40,34 @@ class AudioProcessor:
         self.model_call_query = model_call_query or ModelCall.query
         self.db_session = db_session or db.session
         self.ad_merger = AdMerger()
+
+    # Jev scores every line on its own, so its output needs none of the LLM
+    # path's padding: join ads closer than this, drop blocks shorter than that.
+    JEV_JOIN_GAP_SECONDS = 15.0
+    JEV_MIN_BLOCK_SECONDS = 5.0
+
+    def get_jev_ad_segments(self, post: Post) -> list[tuple[float, float]]:
+        """Ad lines from the Jev detector, joined into blocks by time gap only."""
+        rows = (
+            self.db_session.query(TranscriptSegment)
+            .join(
+                Identification,
+                Identification.transcript_segment_id == TranscriptSegment.id,
+            )
+            .join(ModelCall, Identification.model_call_id == ModelCall.id)
+            .filter(
+                TranscriptSegment.post_id == post.id,
+                Identification.label == "ad",
+                ModelCall.status == "success",
+            )
+            .order_by(TranscriptSegment.start_time)
+            .all()
+        )
+        return join_lines_into_blocks(
+            [(float(r.start_time), float(r.end_time)) for r in rows],
+            gap=self.JEV_JOIN_GAP_SECONDS,
+            min_length=self.JEV_MIN_BLOCK_SECONDS,
+        )
 
     def get_ad_segments(self, post: Post) -> list[tuple[float, float]]:
         """
@@ -327,14 +364,19 @@ class AudioProcessor:
         Returns:
             The merged ad segments that were removed, as millisecond windows.
         """
-        ad_segments = self.get_ad_segments(post)
-
         duration_ms = get_audio_duration_ms(post.unprocessed_audio_path)
         if duration_ms is None:
             raise ValueError(
                 f"Could not determine duration for audio: {post.unprocessed_audio_path}"
             )
 
+        if ad_detector_name() == "jev":
+            merged_ad_segments = self._cut_with_jev(post, duration_ms, output_path)
+            return self._finish_processed_audio(
+                post, output_path, duration_ms, merged_ad_segments
+            )
+
+        ad_segments = self.get_ad_segments(post)
         merged_ad_segments = self.merge_ad_segments(
             duration_ms=duration_ms,
             ad_segments=ad_segments,
@@ -354,7 +396,60 @@ class AudioProcessor:
             out_path=output_path,
             use_vbr=True,
         )
+        return self._finish_processed_audio(
+            post, output_path, duration_ms, merged_ad_segments
+        )
 
+    def _cut_with_jev(
+        self, post: Post, duration_ms: int, output_path: str
+    ) -> list[tuple[int, int]]:
+        """Cut Jev's ad blocks, with edges on pauses and crossfaded joins."""
+        blocks = self.merge_ad_segments(
+            duration_ms=duration_ms,
+            ad_segments=self.get_jev_ad_segments(post),
+            min_ad_segment_length_seconds=self.JEV_MIN_BLOCK_SECONDS,
+            min_ad_segment_separation_seconds=self.JEV_JOIN_GAP_SECONDS,
+        )
+        if blocks:
+            silences = detect_silences(str(post.unprocessed_audio_path))
+            blocks = snap_segments_to_silences(blocks, silences)
+            blocks = self._refine_edges_to_words(post, blocks, duration_ms)
+            blocks = [(max(0, a), min(duration_ms, b)) for a, b in blocks]
+        self.logger.info("Jev cuts for post %s (ms): %s", post.id, blocks)
+        clip_segments_with_crossfade(
+            blocks, in_path=str(post.unprocessed_audio_path), out_path=output_path
+        )
+        return blocks
+
+    def _refine_edges_to_words(
+        self, post: Post, blocks: list[tuple[int, int]], duration_ms: int
+    ) -> list[tuple[int, int]]:
+        """Cut at the exact word where each ad starts and ends, when possible."""
+        # Off by default: on the labeled test set it missed more ad time and cut
+        # more show than line-level cuts. Kept for further tuning.
+        if os.environ.get("JEV_WORD_EDGES", "").lower() not in ("1", "true", "on"):
+            return blocks
+        whisper = getattr(self.config, "whisper", None)
+        if not isinstance(whisper, RemoteWhisperConfig) or not EdgeRefiner.supported(
+            whisper
+        ):
+            return blocks
+        # Imported here: jev_classifier imports app models at module load.
+        from podcast_processor.jev_classifier import JevClient, JevSettings
+
+        settings = JevSettings.from_env()
+        refiner = EdgeRefiner(
+            whisper, settings.model, JevClient(settings.api_key), self.logger
+        )
+        return refiner.refine(blocks, str(post.unprocessed_audio_path), duration_ms)
+
+    def _finish_processed_audio(
+        self,
+        post: Post,
+        output_path: str,
+        duration_ms: int,
+        merged_ad_segments: list[tuple[int, int]],
+    ) -> list[tuple[int, int]]:
         processed_duration_ms = get_audio_duration_ms(output_path)
         if processed_duration_ms is None:
             self.logger.warning(
@@ -390,3 +485,16 @@ class AudioProcessor:
             f"Audio processing complete for post {post.id}, saved to {output_path}"
         )
         return merged_ad_segments
+
+
+def join_lines_into_blocks(
+    lines: list[tuple[float, float]], *, gap: float, min_length: float
+) -> list[tuple[float, float]]:
+    """Join (start, end) lines closer than ``gap`` and drop blocks under ``min_length``."""
+    blocks: list[list[float]] = []
+    for start, end in sorted(lines):
+        if blocks and start - blocks[-1][1] <= gap:
+            blocks[-1][1] = max(blocks[-1][1], end)
+        else:
+            blocks.append([start, end])
+    return [(a, b) for a, b in blocks if b - a >= min_length]

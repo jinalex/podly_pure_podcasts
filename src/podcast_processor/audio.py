@@ -1,6 +1,7 @@
 import logging
 import math
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -387,3 +388,136 @@ def split_audio(
 
     logger.info("[FFMPEG_SPLIT] Split complete: created %d chunks", len(chunks))
     return chunks
+
+
+_SILENCE_START_RE = re.compile(r"silence_start: (-?[\d.]+)")
+_SILENCE_END_RE = re.compile(r"silence_end: (-?[\d.]+)")
+
+
+def parse_silencedetect(stderr: str) -> list[tuple[float, float]]:
+    """Parse ffmpeg ``silencedetect`` log lines into (start, end) seconds."""
+    silences: list[tuple[float, float]] = []
+    start: float | None = None
+    for line in stderr.splitlines():
+        m = _SILENCE_START_RE.search(line)
+        if m:
+            start = max(0.0, float(m.group(1)))
+            continue
+        m = _SILENCE_END_RE.search(line)
+        if m and start is not None:
+            silences.append((start, float(m.group(1))))
+            start = None
+    return silences
+
+
+def detect_silences(
+    in_path: str, noise_db: float = -35.0, min_duration: float = 0.25
+) -> list[tuple[float, float]]:
+    """Pauses in the audio, used to land cuts between words instead of mid-word."""
+    try:
+        _, err = (
+            ffmpeg.input(in_path)
+            .filter("silencedetect", noise=f"{noise_db}dB", d=min_duration)
+            .output("-", format="null")
+            .run(capture_stdout=True, capture_stderr=True)
+        )
+    except ffmpeg.Error as e:
+        logger.warning(
+            "silencedetect failed, cuts will not snap to pauses: %s",
+            e.stderr.decode() if getattr(e, "stderr", None) else e,
+        )
+        return []
+    return parse_silencedetect(err.decode(errors="replace"))
+
+
+def snap_segments_to_silences(
+    ad_segments_ms: list[tuple[int, int]],
+    silences: list[tuple[float, float]],
+    outward_ms: int = 4000,
+    inward_ms: int = 1500,
+) -> list[tuple[int, int]]:
+    """Move each cut edge to the middle of the nearest pause.
+
+    A cut start may move up to ``outward_ms`` earlier or ``inward_ms`` later; a
+    cut end up to ``inward_ms`` earlier or ``outward_ms`` later. Edges with no
+    pause in range stay where they are. Overlapping results are merged.
+    """
+    mids = [int((a + b) / 2 * 1000) for a, b in silences]
+
+    def nearest(t: int, lo: int, hi: int) -> int:
+        best = None
+        for m in mids:
+            if lo <= m <= hi and (best is None or abs(m - t) < abs(best - t)):
+                best = m
+        return t if best is None else best
+
+    snapped: list[tuple[int, int]] = []
+    for start, end in ad_segments_ms:
+        s = nearest(start, start - outward_ms, start + inward_ms)
+        e = nearest(end, end - inward_ms, end + outward_ms)
+        if e <= s:
+            s, e = start, end
+        if snapped and s <= snapped[-1][1]:
+            snapped[-1] = (snapped[-1][0], max(snapped[-1][1], e))
+        else:
+            snapped.append((s, e))
+    return snapped
+
+
+def clip_segments_with_crossfade(
+    ad_segments_ms: list[tuple[int, int]],
+    in_path: str,
+    out_path: str,
+    crossfade_ms: int = 150,
+    use_vbr: bool = True,
+) -> None:
+    """Remove ad segments and blend each join with a short crossfade."""
+    audio_duration_ms = get_audio_duration_ms(in_path)
+    assert audio_duration_ms is not None
+    keep: list[tuple[int, int]] = []
+    last_end = 0
+    for start_ms, end_ms in ad_segments_ms:
+        if start_ms > last_end:
+            keep.append((last_end, start_ms))
+        last_end = max(last_end, end_ms)
+    if last_end < audio_duration_ms:
+        keep.append((last_end, audio_duration_ms))
+    if not keep:
+        raise ValueError("No audio segments to keep after ad removal")
+    # A crossfade needs both sides longer than the fade itself.
+    keep = [k for k in keep if k[1] - k[0] > 2 * crossfade_ms] or keep
+
+    src = ffmpeg.input(in_path).audio
+    parts = [
+        src.filter("atrim", start=a / 1000.0, end=b / 1000.0).filter(
+            "asetpts", "PTS-STARTPTS"
+        )
+        for a, b in keep
+    ]
+    out = parts[0]
+    for nxt in parts[1:]:
+        out = ffmpeg.filter(
+            [out, nxt], "acrossfade", d=crossfade_ms / 1000.0, c1="tri", c2="tri"
+        )
+    encoding_args = _get_encoding_args(use_vbr)
+    logger.info(
+        "[FFMPEG_XFADE] %s -> %s (%d pieces, %d ms crossfades)",
+        in_path,
+        out_path,
+        len(keep),
+        crossfade_ms,
+    )
+    try:
+        (
+            ffmpeg.output(out, out_path, acodec="libmp3lame", **encoding_args)
+            .overwrite_output()
+            .run(capture_stdout=True, capture_stderr=True)
+        )
+    except ffmpeg.Error as e:
+        logger.warning(
+            "Crossfade cut failed, falling back to plain cuts: %s",
+            e.stderr.decode() if getattr(e, "stderr", None) else e,
+        )
+        _clip_segments_simple(
+            ad_segments_ms, in_path, out_path, audio_duration_ms, encoding_args
+        )

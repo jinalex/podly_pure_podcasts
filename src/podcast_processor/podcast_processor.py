@@ -15,6 +15,7 @@ from app.extensions import db
 from app.models import Post, ProcessingJob, TranscriptSegment
 from app.writer.client import writer_client
 from podcast_processor.ad_classifier import AdClassifier, ClassificationIncompleteError
+from podcast_processor.ad_detector import ad_detector_name
 from podcast_processor.audio import (
     clip_segments_exact,
     get_audio_duration_ms,
@@ -145,6 +146,8 @@ class PodcastProcessor:
             self.ad_classifier = AdClassifier(config)
         else:
             self.ad_classifier = ad_classifier
+
+        self.jev_classifier: Any | None = None
 
         if audio_processor is None:
             self.audio_processor = AudioProcessor(config=config, logger=self.logger)
@@ -1016,6 +1019,19 @@ class PodcastProcessor:
         self.status_manager.update_job_status(
             job, "running", 3, "Identifying ads", 75.0
         )
+        if ad_detector_name() == "jev":
+            if self.jev_classifier is None:
+                # Imported here: jev_classifier imports app models, which import
+                # this module.
+                from podcast_processor.jev_classifier import JevAdClassifier
+
+                self.jev_classifier = JevAdClassifier(
+                    logger=self.logger, db_session=self.db_session
+                )
+            self.jev_classifier.classify(
+                transcript_segments=transcript_segments, post=post
+            )
+            return
         user_prompt_template = self.get_user_prompt_template(
             DEFAULT_USER_PROMPT_TEMPLATE_PATH
         )
