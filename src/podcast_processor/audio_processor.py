@@ -1,4 +1,5 @@
 import logging
+import os
 from typing import Any
 
 from app.extensions import db
@@ -424,6 +425,10 @@ class AudioProcessor:
         self, post: Post, blocks: list[tuple[int, int]], duration_ms: int
     ) -> list[tuple[int, int]]:
         """Cut at the exact word where each ad starts and ends, when possible."""
+        # Off by default: on the labeled test set it missed more ad time and cut
+        # more show than line-level cuts. Kept for further tuning.
+        if os.environ.get("JEV_WORD_EDGES", "").lower() not in ("1", "true", "on"):
+            return blocks
         whisper = getattr(self.config, "whisper", None)
         if not isinstance(whisper, RemoteWhisperConfig) or not EdgeRefiner.supported(
             whisper
